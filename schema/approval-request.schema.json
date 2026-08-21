@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/yagebin79386/fail-closed-gate/schema/approval-request.schema.json",
+  "title": "Approval request (approval-request.v1)",
+  "description": "One gate raised for one consequential action. The request_id is a hash of (pipeline_id, subject, subject_ref, title), so re-raising the same gate reuses the same id instead of stacking duplicates.",
+  "type": "object",
+  "required": ["schema_version", "request_id", "pipeline_id", "subject", "title", "created_at"],
+  "properties": {
+    "schema_version": {"const": "approval-request.v1"},
+    "request_id": {"type": "string", "pattern": "^[0-9a-f]{12}$"},
+    "pipeline_id": {"type": "string", "minLength": 1, "description": "Which automated lane is asking."},
+    "subject": {"type": "string", "minLength": 1, "description": "The kind of action being gated, e.g. content_publish, config_change."},
+    "subject_ref": {"type": "string", "description": "Stable reference to the specific thing, e.g. a content id."},
+    "title": {"type": "string", "minLength": 1},
+    "body": {"type": "string", "description": "What the approver reads before deciding."},
+    "context": {"type": "object", "additionalProperties": {"type": "string"}},
+    "artifact_ref": {"type": "string", "description": "Path or URL of the artifact under review."},
+    "approvers": {"type": "array", "items": {"type": "string"}, "description": "Actor ids allowed to decide. Empty = transport decides."},
+    "route": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Opaque delivery hints for the transport (a channel, an email, a webhook). The core never interprets these."},
+    "expires_at": {"type": "string", "format": "date-time", "description": "After this moment the sweep closes the request as expired. Absent = the gate never times out."},
+    "created_at": {"type": "string", "format": "date-time"},
+    "created_by": {"type": "string"}
+  }
+}
