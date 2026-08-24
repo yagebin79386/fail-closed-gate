@@ -119,8 +119,8 @@ decisions, revived gates, missing archives, the unswept-but-overdue window.
 
 ## Provenance
 
-Extracted from the approval layer of [Silicon Awakening](https://siliconawakening.tech)'s agent
-operating system, where every outward-facing action — publishing, config changes, upgrades — passes
+Extracted by [Ruiqi Tan](https://siliconawakening.tech/ruiqi-tan) from the approval layer of
+[Silicon Awakening](https://siliconawakening.tech)'s agent operating system, where every outward-facing action — publishing, config changes, upgrades — passes
 a gate with these semantics. Generalised for release: the Telegram transport stayed home; the
 protocol is what travels.
 
