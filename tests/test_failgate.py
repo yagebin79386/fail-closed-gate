@@ -209,6 +209,314 @@ def test_cli_request_refuses_silent_rerase_of_decided_gate(store, capsys):
     assert fg.main(argv + ["--supersede"]) == 0
 
 
+
+# ── helpers for the ported rules ──────────────────────────────────────────
+
+def ledger_lines(store):
+    """Every decision record, oldest first, whichever day's file it is in."""
+    lines = [json.loads(line) for path in store.decisions_dir.glob("*.jsonl")
+             for line in path.read_text().splitlines() if line.strip()]
+    return sorted(lines, key=lambda r: r["decided_at"])
+
+
+def assert_fits_decision_schema(record):
+    """No jsonschema dependency: check required fields and that every field the
+    code writes is one the schema documents."""
+    schema = json.loads((fg.SCHEMA_DIR / "approval-decision.schema.json")
+                        .read_text(encoding="utf-8"))
+    missing = set(schema["required"]) - set(record)
+    unknown = set(record) - set(schema["properties"])
+    assert not missing and not unknown, (missing, unknown)
+
+
+def expire(store, request):
+    """Sweep the gate at a simulated time past its deadline."""
+    late = fg.utc_now() + dt.timedelta(hours=100)
+    [record] = fg.sweep_expired(store, now=late)
+    assert record["request_id"] == request["request_id"]
+    return record
+
+
+def after(record, hours=1):
+    """A moment after the given decision — when a late answer arrives."""
+    return fg.parse_iso(record["decided_at"]) + dt.timedelta(hours=hours)
+
+
+# ── a late decision on an expired gate ────────────────────────────────────
+# Expiry is the absence of a decision (it never names a decider), so it must
+# not outrank someone who answers after the deadline. Production lesson: an
+# approval given after the gate aged out bounced as "already resolved" and had
+# nowhere to go. Timeout still never means consent; it stops meaning
+# "undecidable".
+
+def test_a_late_decision_on_an_expired_gate_is_recorded(store):
+    request = raise_gate(store)
+    rid = request["request_id"]
+    expiry = expire(store, request)
+    assert fg.gate_state(store, rid) == "blocked"
+
+    _, record = store.resolve(rid, "approved", source="reply", actor_name="Reviewer",
+                              now=after(expiry))
+    assert record["decision"] == "approved"
+    assert record["supersedes"]["decision"] == "expired"
+    assert_fits_decision_schema(record)
+    assert [r["decision"] for r in ledger_lines(store)] == ["expired", "approved"]
+    assert fg.gate_state(store, rid) == "proceed"
+
+
+def test_the_replaced_expiry_stays_auditable(store):
+    request = raise_gate(store)
+    rid = request["request_id"]
+    expire(store, request)
+    _, record = store.resolve(rid, "rejected", source="reply", actor_name="Reviewer")
+
+    [retired] = store.resolved_dir.glob(f"{rid}.superseded-*.json")
+    assert retired.name == record["supersedes"]["archived_as"]
+    old = json.loads(retired.read_text(encoding="utf-8"))
+    assert old["decision"] == "expired" and "decided_by" not in old["decision_record"]
+    assert store.load_resolved(rid)["decision"] == "rejected"
+
+
+def test_a_late_decision_is_itself_final(store):
+    """Only expiry is replaceable: the answer that replaced it is not."""
+    request = raise_gate(store)
+    rid = request["request_id"]
+    expire(store, request)
+    store.resolve(rid, "approved", source="reply", actor_name="A")
+    with pytest.raises(fg.AlreadyResolved) as exc:
+        store.resolve(rid, "rejected", source="button", actor_name="B")
+    assert exc.value.record["decision"] == "approved"
+    assert len(ledger_lines(store)) == 2
+
+
+def test_expiry_never_replaces_expiry_and_never_becomes_approval(store):
+    assert fg.SUPERSEDABLE_DECISIONS == frozenset({"expired"})
+    request = raise_gate(store)
+    rid = request["request_id"]
+    record = expire(store, request)
+    assert "decided_by" not in record and "supersedes" not in record
+    with pytest.raises(fg.AlreadyResolved):
+        store.resolve(rid, "expired", source="expiry")
+    assert [r["decision"] for r in ledger_lines(store)] == ["expired"]
+    assert fg.gate_state(store, rid) == "blocked"
+
+
+def test_a_late_decision_answers_the_re_raised_request_when_there_is_one(store):
+    request = raise_gate(store)
+    rid = request["request_id"]
+    expire(store, request)
+    store.save_pending({**request, "body": "second draft"})
+    store.resolve(rid, "approved", source="reply", actor_name="A")
+    assert store.load_resolved(rid)["body"] == "second draft"
+    assert store.load_pending(rid) is None
+
+
+def test_cli_decide_accepts_a_late_answer(store, capsys):
+    request = raise_gate(store)
+    rid = request["request_id"]
+    expire(store, request)
+    root = str(store.root)
+    assert fg.main(["--root", root, "decide", rid, "approved", "--by", "R"]) == 0
+    assert fg.main(["--root", root, "gate", rid]) == 0
+
+
+# ── record: decisions made outside the transport ──────────────────────────
+
+def recorded_request(**over):
+    fields = dict(pipeline_id="content", subject="publish", title="Publish the weekly post",
+                  subject_ref="post-1")
+    fields.update(over)
+    return fg.build_request(**fields)
+
+
+def test_record_raises_and_decides_in_one_step(store):
+    request = recorded_request()
+    _, record = fg.record_decision(store, request, "approved", source="agent-lane",
+                                   actor_name="policy-reviewer")
+    assert record["decided_by"] == {"display_name": "policy-reviewer"}
+    assert record["source"] == "agent-lane"
+    assert fg.gate_state(store, request["request_id"]) == "proceed"
+    assert store.list_pending() == [], "no card left open for a decision already made"
+    assert len(ledger_lines(store)) == 1
+
+
+def test_record_does_not_overwrite_a_real_decision(store):
+    request = recorded_request()
+    fg.record_decision(store, request, "approved", source="meeting", actor_name="A")
+    with pytest.raises(fg.AlreadyResolved) as exc:
+        fg.record_decision(store, request, "rejected", source="agent-lane",
+                           actor_name="policy-reviewer")
+    assert exc.value.record["decision"] == "approved"
+    assert len(ledger_lines(store)) == 1
+    assert store.list_pending() == [], "a refused record must not leave a stray request"
+
+
+def test_record_after_expiry_is_the_late_decision(store):
+    """The production case: the gate aged out, then a human approved in chat."""
+    request = raise_gate(store)
+    expiry = expire(store, request)
+    _, record = fg.record_decision(store, recorded_request(), "approved",
+                                   source="chat", actor_name="Reviewer", now=after(expiry))
+    assert record["supersedes"]["decision"] == "expired"
+    assert [r["decision"] for r in ledger_lines(store)] == ["expired", "approved"]
+
+
+def test_record_resolves_a_gate_that_is_already_pending(store):
+    raised = fg.build_request(pipeline_id="content", subject="publish",
+                              title="Publish the weekly post", subject_ref="post-1",
+                              route={"channel": "#approvals"})
+    store.save_pending(raised)
+    fg.record_decision(store, recorded_request(), "rejected", source="meeting",
+                       actor_name="Reviewer")
+    archived = store.load_resolved(raised["request_id"])
+    assert archived["route"] == {"channel": "#approvals"}, "the raised request is the one decided"
+
+
+def test_record_refuses_expiry_and_anonymous_decisions(store):
+    request = recorded_request()
+    with pytest.raises(ValueError):
+        fg.record_decision(store, request, "expired", source="record", actor_name="A")
+    with pytest.raises(ValueError):
+        fg.record_decision(store, request, "approved", source="record")
+    assert not store.root.exists(), "a refused record writes nothing"
+
+
+def test_cli_record_exit_codes(store, capsys):
+    root = str(store.root)
+    argv = ["--root", root, "record", "--pipeline", "p", "--subject", "s", "--title", "t",
+            "--by", "policy-reviewer", "--source", "agent-lane"]
+    assert fg.main(argv + ["--decision", "approved"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "approved"
+    assert fg.main(argv + ["--decision", "rejected"]) == 2
+
+
+# ── approve one of several options ────────────────────────────────────────
+
+def raise_options_gate(store):
+    request = fg.build_request(pipeline_id="calls", subject="schedule",
+                               title="Pick a call time", subject_ref="lead-7",
+                               options=["Tue 16:00 UTC", "Wed 10:00 UTC"])
+    store.save_pending(request)
+    return request
+
+
+def test_an_approval_of_options_records_which_one(store):
+    request = raise_options_gate(store)
+    _, record = store.resolve(request["request_id"], "approved", source="button",
+                              actor_name="R", choice=2)
+    assert record["choice"] == 2 and record["choice_label"] == "Wed 10:00 UTC"
+    assert_fits_decision_schema(record)
+    assert fg.gate_state(store, request["request_id"]) == "proceed"
+
+
+@pytest.mark.parametrize("decision, choice", [
+    ("approved", None),      # an approval that does not say which option
+    ("approved", 3),         # an option the request never offered
+    ("approved", 0),
+    ("approved", True),      # a bool is not an option number
+    ("rejected", 1),         # only an approval picks an option
+])
+def test_a_choice_the_request_did_not_offer_decides_nothing(store, decision, choice):
+    request = raise_options_gate(store)
+    with pytest.raises(ValueError):
+        store.resolve(request["request_id"], decision, source="button",
+                      actor_name="R", choice=choice)
+    assert ledger_lines(store) == []
+    assert fg.gate_state(store, request["request_id"]) == "pending"
+
+
+def test_a_choice_on_a_gate_without_options_decides_nothing(store):
+    request = raise_gate(store)
+    with pytest.raises(ValueError):
+        store.resolve(request["request_id"], "approved", source="reply",
+                      actor_name="R", choice=1)
+    assert ledger_lines(store) == []
+
+
+def test_other_outcomes_of_an_options_gate_need_no_choice(store):
+    request = raise_options_gate(store)
+    _, record = store.resolve(request["request_id"], "rejected", source="button",
+                              actor_name="R")
+    assert "choice" not in record
+    assert fg.gate_state(store, request["request_id"]) == "blocked"
+
+
+def test_an_option_needs_a_label():
+    with pytest.raises(ValueError):
+        fg.build_request(pipeline_id="p", subject="s", title="t", options=["a", " "])
+
+
+def test_cli_options_round_trip(store, capsys):
+    root = str(store.root)
+    assert fg.main(["--root", root, "request", "--pipeline", "p", "--subject", "s",
+                    "--title", "t", "--option", "A", "--option", "B"]) == 0
+    rid = json.loads(capsys.readouterr().out)["request_id"]
+    assert fg.main(["--root", root, "decide", rid, "approved", "--by", "R"]) == 2
+    assert fg.main(["--root", root, "decide", rid, "approved", "--by", "R",
+                    "--choice", "2"]) == 0
+    assert json.loads(capsys.readouterr().out)["choice_label"] == "B"
+
+
+# ── a decided gate must not keep looking open ─────────────────────────────
+# Production lesson: the decision landed on disk, the network dropped the edit
+# that should have shown it, and the approver kept pressing buttons on a gate
+# that had already closed. The decision is authoritative; the display is
+# tracked separately so a later pass can repair it.
+
+def decided_gate(store, title="Publish the weekly post"):
+    request = raise_gate(store, title=title)
+    store.resolve(request["request_id"], "approved", source="button", actor_name="R")
+    return request["request_id"]
+
+
+def test_a_decision_the_transport_failed_to_show_is_queued(store):
+    rid = decided_gate(store)
+    state = store.mark_synced(rid, False)
+    assert state["synced"] is False and state["attempts"] == 1
+    assert [a["request_id"] for a in store.needing_sync()] == [rid]
+    store.mark_synced(rid, True)
+    assert store.needing_sync() == []
+    assert fg.gate_state(store, rid) == "proceed", "sync bookkeeping never touches the decision"
+
+
+def test_sync_retries_are_capped(store):
+    rid = decided_gate(store)
+    for _ in range(3):
+        store.mark_synced(rid, False)
+    assert store.needing_sync(max_attempts=3) == []
+    assert len(store.needing_sync(max_attempts=4)) == 1
+
+
+def test_archives_never_reported_on_are_left_alone(store):
+    """Adopting sync tracking later must not re-send every old decision."""
+    decided_gate(store)
+    assert store.needing_sync() == []
+    assert store.mark_synced("000000000000", True) is None
+
+
+def test_a_retired_archive_is_not_queued(store):
+    request = raise_gate(store)
+    rid = request["request_id"]
+    store.resolve(rid, "rejected", source="button", actor_name="R")
+    store.mark_synced(rid, False)
+    store.supersede_resolved(rid)
+    assert store.needing_sync() == []
+
+
+def test_cli_sync_round_trip(store, capsys):
+    rid = decided_gate(store)
+    root = str(store.root)
+    assert fg.main(["--root", root, "synced", rid, "--failed"]) == 0
+    capsys.readouterr()
+    assert fg.main(["--root", root, "list", "--unsynced"]) == 0
+    assert capsys.readouterr().out.startswith(rid)
+    assert fg.main(["--root", root, "synced", rid]) == 0
+    capsys.readouterr()
+    fg.main(["--root", root, "list", "--unsynced"])
+    assert capsys.readouterr().out == ""
+    assert fg.main(["--root", root, "synced", "000000000000"]) == 2
+
+
 # ── packaging ─────────────────────────────────────────────────────────────
 
 def test_cli_reports_its_version(capsys):

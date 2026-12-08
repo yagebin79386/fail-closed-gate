@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/yagebin79386/fail-closed-gate/schema/approval-decision.schema.json",
   "title": "Approval decision record (approval-decision.v1)",
-  "description": "One appended line in the daily ledger. Exactly one record exists per request; `expired` deliberately carries no decided_by, so an unattended timeout can never impersonate consent.",
+  "description": "One appended line in the daily ledger. One record decides a request; `expired` deliberately carries no decided_by, so an unattended timeout can never impersonate consent. The single exception: a later real decision may replace an expiry, and then says so in `supersedes`.",
   "type": "object",
   "required": ["schema_version", "request_id", "pipeline_id", "subject", "decision", "decided_at", "source"],
   "properties": {
@@ -13,6 +13,17 @@
     "subject_ref": {"type": "string"},
     "title": {"type": "string"},
     "decision": {"enum": ["approved", "rejected", "revise_requested", "deferred", "expired"]},
+    "choice": {"type": "integer", "minimum": 1, "description": "On an approval of a request with `options`: which option (1-based) was approved."},
+    "choice_label": {"type": "string", "description": "The label of the chosen option, copied so the ledger line reads on its own."},
+    "supersedes": {
+      "type": "object",
+      "required": ["decision"],
+      "properties": {
+        "decision": {"const": "expired"},
+        "archived_as": {"type": "string", "description": "File name the replaced archive was renamed to (never deleted)."}
+      },
+      "description": "Present when this decision arrived after the request had already expired. Only an expiry can be replaced, and never by another expiry."
+    },
     "instructions": {"type": "string", "description": "Free-text guidance from the decider, e.g. what to revise."},
     "decided_by": {
       "type": "object",
@@ -23,12 +34,16 @@
       "description": "Who decided. Forbidden on `expired`: nobody did."
     },
     "decided_at": {"type": "string", "format": "date-time"},
-    "source": {"type": "string", "description": "How the decision arrived: button, reply, cli, expiry, …"}
+    "source": {"type": "string", "description": "How the decision arrived: button, reply, cli, expiry, record, …"}
   },
   "allOf": [
     {
       "if": {"properties": {"decision": {"const": "expired"}}},
-      "then": {"not": {"required": ["decided_by"]}}
+      "then": {"not": {"anyOf": [{"required": ["decided_by"]}, {"required": ["supersedes"]}]}}
+    },
+    {
+      "if": {"required": ["choice"]},
+      "then": {"properties": {"decision": {"const": "approved"}}, "required": ["choice_label"]}
     }
   ]
 }

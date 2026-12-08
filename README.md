@@ -82,6 +82,19 @@ store.resolve(request["request_id"], "approved", source="button", actor_name="Re
 assert failgate.gate_state(store, request["request_id"]) == "proceed"
 ```
 
+Two more shapes a gate can take:
+
+```bash
+# ask which, not just whether: an approval must name one option
+failgate request --pipeline calls --subject schedule --title "Pick a call time" \
+  --option "Tue 16:00 UTC" --option "Wed 10:00 UTC"
+failgate decide 9f8e7d6c5b4a approved --choice 2 --by "Reviewer"
+
+# file a decision made outside the transport (a meeting, an automated reviewer)
+failgate record --pipeline content --subject publish --title "Publish: weekly digest" \
+  --subject-ref post-42 --decision approved --by "policy-reviewer" --source agent-lane
+```
+
 ## Semantics worth stealing
 
 Each of these was earned in production, and each is pinned by a test:
@@ -102,6 +115,30 @@ again.
 **Expired records name no decider.** `decided_by` is forbidden on `expired` (the schema enforces
 it). Nobody decided; the record must not be able to impersonate consent.
 
+**Expiry is not a decision either.** An expired gate is closed, not decided, so someone who answers
+after the deadline is not turned away: their decision is recorded, the expiry archive is renamed
+(never deleted), and the new record says what it `supersedes`. Only an expiry can be replaced, and
+never by another expiry; an approval or a rejection stays final. The lesson: an approval given
+after its card aged out bounced as "already resolved", and the only way to file it was to fake a
+new gate. Expiry alone still never becomes approval. From the late answer on, `gate` reads the new
+outcome; a pipeline that already saw `blocked` and gave up is not re-run for you.
+
+**Approve one of several.** A request can carry `options` (`request --option … --option …`). An
+approval must then say which one (`decide … approved --choice 2`), and the record keeps both the
+number and the label. An approval that does not say which, or that picks an option the request
+never offered, decides nothing and writes nothing.
+
+**Decisions made elsewhere go in the same ledger.** A yes given in a meeting, or by an automated
+reviewer working under a rule you enforce elsewhere (a veto window, say), is filed with `record`:
+raised and decided in one step, no card shown, the same one-decision rule, and it must name who
+decided. Downstream code reads one ledger, not two.
+
+**A decided gate must not keep looking open.** The decision on disk is authoritative; the message
+your transport showed is not. When updating that message fails, the approver keeps pressing buttons
+on a gate that has already closed, which looks exactly like being ignored. Transports report each
+attempt with `synced` (or `synced --failed`), and `list --unsynced` hands back the ones to retry.
+Archives no transport ever reported on are left alone, so adopting this later re-sends nothing.
+
 **Files, not memory.** A gate routinely outlives the process — often the *machine* — that raised
 it. Everything is plain JSON on disk; the daily ledger is JSONL you can grep, ship, and diff.
 
@@ -120,11 +157,20 @@ A complete transport is three responsibilities:
 That's it. The reference implementation this was extracted from is a Telegram bot with inline
 buttons; nothing about the protocol requires one.
 
+Two habits keep a transport honest when the network is not:
+
+- Acknowledge an answer to your platform (mark the webhook handled, advance the polling offset)
+  only after `decide` has returned. A redelivered answer is harmless, because the second decision
+  is refused; an acknowledged-then-lost one is a click that never happened.
+- After each attempt to show a decision, run `failgate synced <id>` (with `--failed` if it did not
+  go through), and retry whatever `failgate list --unsynced` returns on the next pass.
+
 ## Schemas
 
 [`approval-request.schema.json`](https://github.com/yagebin79386/fail-closed-gate/blob/main/src/failgate/schema/approval-request.schema.json) and
 [`approval-decision.schema.json`](https://github.com/yagebin79386/fail-closed-gate/blob/main/src/failgate/schema/approval-decision.schema.json) — the decision
-schema mechanically enforces "expired names no decider" via `if/then`. Both ship inside the
+schema mechanically enforces "expired names no decider" via `if/then`, along with "only an
+approval carries a `choice`" and "an expiry never replaces an expiry". Both ship inside the
 package; `failgate.SCHEMA_DIR` is their directory.
 
 ## Tests
@@ -133,8 +179,9 @@ package; `failgate.SCHEMA_DIR` is their directory.
 pip install -e ".[dev]" && pytest
 ```
 
-22 tests, leaning on the edges where approval flows quietly go permissive: expiry, double
-decisions, revived gates, missing archives, the unswept-but-overdue window.
+49 tests, leaning on the edges where approval flows quietly go permissive: expiry, double
+decisions, revived gates, missing archives, the unswept-but-overdue window, late answers to
+expired gates, and options nobody offered.
 
 ## Related
 
