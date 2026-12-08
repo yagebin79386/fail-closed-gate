@@ -1,12 +1,24 @@
 # fail-closed-gate
 
-**Human approval gates for autonomous systems, where a timeout never reads as consent.**
-
-A file-backed approval store, an append-only decision ledger, and one enforced rule:
+A **human-in-the-loop approval gate for AI agents** is the point where an agent that is about to do
+something consequential — publish, spend, delete, deploy — stops, asks a person, and does not act
+until that person answers. fail-closed-gate is that gate for autonomous systems, built so that a
+timeout never reads as consent: a file-backed approval store, an append-only decision ledger, and
+one enforced rule:
 
 > **Expiry is not approval. Silence is not consent. An unanswered request fails closed.**
 
 Stdlib Python, no dependencies, transport-agnostic. `grep` is the query language.
+
+## Install
+
+```bash
+pip install fail-closed-gate
+```
+
+Python 3.9+, nothing else. You get the `failgate` module and the `failgate` command (also installed
+as `fail-closed-gate`). Would rather vendor it? [`src/failgate/__init__.py`](https://github.com/yagebin79386/fail-closed-gate/blob/main/src/failgate/__init__.py)
+is one stdlib-only file; copy it into your project as `failgate.py`.
 
 ---
 
@@ -39,22 +51,36 @@ answer.
 
 ```bash
 # 1. the pipeline raises a gate (idempotent: same gate → same id)
-./failgate.py request --pipeline content --subject publish \
+failgate request --pipeline content --subject publish \
   --title "Publish: weekly digest" --subject-ref post-42 \
   --expires-in-hours 72 --route channel=#approvals
 
 # 2. a human decides (via whatever transport you wired — or directly)
-./failgate.py decide 1a2b3c4d5e6f approved --by "Reviewer" --actor-id r1
+failgate decide 1a2b3c4d5e6f approved --by "Reviewer" --actor-id r1
 
 # 3. a cron closes whatever nobody answered — silence is not consent
-./failgate.py sweep
+failgate sweep
 
 # 4. the pipeline gates on the outcome: exit 0 proceed, 1 pending, 2 blocked
-./failgate.py gate 1a2b3c4d5e6f && publish.sh post-42
+failgate gate 1a2b3c4d5e6f && publish.sh post-42
 ```
 
 `gate` is fail-closed on every edge: unknown id → blocked; request overdue but the sweep hasn't run
 yet → blocked; every outcome except `approved` → blocked.
+
+The same calls from Python:
+
+```python
+import failgate
+
+store = failgate.ApprovalStore("approvals")
+request = failgate.build_request(pipeline_id="content", subject="publish",
+                                 title="Publish: weekly digest", subject_ref="post-42")
+store.save_pending(request)
+# ... later, from your transport:
+store.resolve(request["request_id"], "approved", source="button", actor_name="Reviewer")
+assert failgate.gate_state(store, request["request_id"]) == "proceed"
+```
 
 ## Semantics worth stealing
 
@@ -96,17 +122,18 @@ buttons; nothing about the protocol requires one.
 
 ## Schemas
 
-[`schema/approval-request.schema.json`](schema/approval-request.schema.json) and
-[`schema/approval-decision.schema.json`](schema/approval-decision.schema.json) — the decision
-schema mechanically enforces "expired names no decider" via `if/then`.
+[`approval-request.schema.json`](https://github.com/yagebin79386/fail-closed-gate/blob/main/src/failgate/schema/approval-request.schema.json) and
+[`approval-decision.schema.json`](https://github.com/yagebin79386/fail-closed-gate/blob/main/src/failgate/schema/approval-decision.schema.json) — the decision
+schema mechanically enforces "expired names no decider" via `if/then`. Both ship inside the
+package; `failgate.SCHEMA_DIR` is their directory.
 
 ## Tests
 
 ```bash
-uvx --from pytest pytest tests/
+pip install -e ".[dev]" && pytest
 ```
 
-18 tests, leaning on the edges where approval flows quietly go permissive: expiry, double
+22 tests, leaning on the edges where approval flows quietly go permissive: expiry, double
 decisions, revived gates, missing archives, the unswept-but-overdue window.
 
 ## Related

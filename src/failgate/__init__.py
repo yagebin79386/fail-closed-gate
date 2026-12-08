@@ -36,8 +36,8 @@ Design points, each earned in production:
   `route` field carries opaque delivery hints; a transport reads pending
   requests, shows them to humans however it likes, and calls `decide`.
 
-Stdlib only. Copy this file into your project or `curl` it; there is nothing
-to install.
+Stdlib only, one file. `pip install fail-closed-gate`, or copy this file into
+your project as `failgate.py`; it imports nothing from its own package.
 
 Freeze this file in whatever tier of your system humans control. If an agent
 can edit the gate, it can decide that silence means yes.
@@ -53,11 +53,16 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
+__version__ = "0.1.0"
+
 SCHEMA_VERSION = "approval-request.v1"
 DECISION_SCHEMA_VERSION = "approval-decision.v1"
 REQUEST_ID_LEN = 12
 DEFAULT_EXPIRY_HOURS = 72.0
 DEFAULT_ROOT = Path(os.environ.get("FAILGATE_ROOT", "./approvals"))
+
+#: The JSON Schemas for requests and decision records ship next to this module.
+SCHEMA_DIR = Path(__file__).resolve().parent / "schema"
 
 #: Every way a request can end. Nothing here means "still open".
 TERMINAL_DECISIONS = frozenset(
@@ -358,6 +363,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="failgate",
         description="Human approval gates where a timeout never reads as consent.")
+    ap.add_argument("--version", action="version",
+                    version=f"fail-closed-gate {__version__}")
     ap.add_argument("--root", default=str(DEFAULT_ROOT),
                     help="Approvals directory (default ./approvals or $FAILGATE_ROOT).")
     sub = ap.add_subparsers(dest="command", required=True)

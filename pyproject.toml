@@ -1,0 +1,71 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fail-closed-gate"
+version = "0.1.0"
+description = "Human-in-the-loop approval gate for AI agents and pipelines: file-backed requests, an append-only decision ledger, and a timeout that never counts as consent."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "Ruiqi Tan" }]
+keywords = [
+    "human-in-the-loop",
+    "approval",
+    "approval-gate",
+    "ai-agents",
+    "agent-governance",
+    "fail-closed",
+    "audit-log",
+    "decision-ledger",
+    "guardrails",
+    "automation",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Systems Administration",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+failgate = "failgate:main"
+fail-closed-gate = "failgate:main"
+
+[project.urls]
+Homepage = "https://github.com/yagebin79386/fail-closed-gate"
+Source = "https://github.com/yagebin79386/fail-closed-gate"
+Issues = "https://github.com/yagebin79386/fail-closed-gate/issues"
+Changelog = "https://github.com/yagebin79386/fail-closed-gate/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/failgate"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/failgate",
+    "tests",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

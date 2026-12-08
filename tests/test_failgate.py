@@ -9,16 +9,18 @@ noted inline.
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import json
+import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-_spec = importlib.util.spec_from_file_location(
-    "failgate", Path(__file__).resolve().parents[1] / "failgate.py")
-fg = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(fg)
+import failgate as fg
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 def raise_gate(store, *, title="Publish the weekly post", hours=72.0):
@@ -205,3 +207,48 @@ def test_cli_request_refuses_silent_rerase_of_decided_gate(store, capsys):
     store.resolve(rid, "rejected", source="test", actor_name="A")
     assert fg.main(argv) == 2, "re-raising a decided gate must be explicit"
     assert fg.main(argv + ["--supersede"]) == 0
+
+
+# ── packaging ─────────────────────────────────────────────────────────────
+
+def test_cli_reports_its_version(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        fg.main(["--version"])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"fail-closed-gate {fg.__version__}"
+
+
+def test_python_dash_m_runs_the_same_cli(tmp_path):
+    # Point the child at the same copy under test (installed or src/).
+    env = {**os.environ, "PYTHONPATH": str(Path(fg.__file__).resolve().parents[1])}
+    out = subprocess.run(
+        [sys.executable, "-m", "failgate", "--root", str(tmp_path), "gate",
+         "000000000000"], capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert out.returncode == 2 and out.stdout.strip() == "blocked"
+
+
+def test_the_schemas_ship_with_the_package_and_match_the_code():
+    """The schemas live inside the package (one copy, in the wheel). They must
+    agree with the module on the version strings and the decision vocabulary,
+    or a validator downstream rejects records the code writes."""
+    request = json.loads((fg.SCHEMA_DIR / "approval-request.schema.json")
+                         .read_text(encoding="utf-8"))
+    decision = json.loads((fg.SCHEMA_DIR / "approval-decision.schema.json")
+                          .read_text(encoding="utf-8"))
+    assert request["properties"]["schema_version"]["const"] == fg.SCHEMA_VERSION
+    assert decision["properties"]["schema_version"]["const"] == fg.DECISION_SCHEMA_VERSION
+    assert set(decision["properties"]["decision"]["enum"]) == fg.TERMINAL_DECISIONS
+
+
+def test_the_version_agrees_across_every_file_that_states_it():
+    """pyproject feeds the wheel, __init__ feeds `--version`, the changelog
+    tells people what changed. A release where they disagree publishes one
+    number and claims another."""
+    pyproject = REPO / "pyproject.toml"
+    if not pyproject.exists():
+        pytest.skip("not running from a source checkout")
+    in_pyproject = re.search(r'^version = "([^"]+)"',
+                             pyproject.read_text(encoding="utf-8"), re.M).group(1)
+    assert in_pyproject == fg.__version__
+    changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{fg.__version__}]" in changelog

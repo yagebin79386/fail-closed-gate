@@ -1,0 +1,64 @@
+name: publish
+
+# Publishes to PyPI when a GitHub release is published.
+#
+# Authentication is PyPI Trusted Publishing (OIDC), so there is no API token
+# stored in this repository. Configure it once on PyPI:
+#   PyPI → Your projects → Publishing → Add a new pending publisher
+#     PyPI project name: fail-closed-gate
+#     owner: yagebin79386   repository: fail-closed-gate
+#     workflow: publish.yml   environment: pypi
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install build
+      - run: python -m build
+
+      # A release that fails its own tests should not reach PyPI. The src
+      # layout means these tests import the installed wheel, not the checkout.
+      - name: Test the built wheel
+        run: |
+          python -m venv /tmp/release
+          /tmp/release/bin/pip install "$(echo dist/*.whl)[dev]"
+          /tmp/release/bin/python -m pytest
+          /tmp/release/bin/failgate --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+
+    permissions:
+      id-token: write # required for trusted publishing
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      # Tolerate a version already on the index, so a re-run — or a GitHub
+      # release created after a manual dispatch — is a no-op rather than a
+      # confusing failure.
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
