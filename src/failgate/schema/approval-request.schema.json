@@ -17,6 +17,7 @@
     "artifact_ref": {"type": "string", "description": "Path or URL of the artifact under review."},
     "approvers": {"type": "array", "items": {"type": "string"}, "description": "Actor ids allowed to decide. Empty = transport decides."},
     "route": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Opaque delivery hints for the transport (a channel, an email, a webhook). The core never interprets these."},
+    "options": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "description": "Makes the gate 'approve one of these'. An approval must then carry a `choice` naming one of them (1-based); a choice the request never offered decides nothing."},
     "expires_at": {"type": "string", "format": "date-time", "description": "After this moment the sweep closes the request as expired. Absent = the gate never times out."},
     "created_at": {"type": "string", "format": "date-time"},
     "created_by": {"type": "string"}

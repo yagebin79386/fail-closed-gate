@@ -27,6 +27,10 @@ Design points, each earned in production:
 * **One decision per request.** A double-click, a race between two approvers,
   or a replayed webhook cannot append a second record; the loser receives the
   winning record in an `AlreadyResolved` exception.
+* **Expiry is not a decision either.** Because nobody decided an expired gate,
+  it does not outrank someone who later does: a late, real decision replaces
+  the expiry (whose archive is renamed, not deleted). Expiry alone still never
+  becomes approval — it just stops meaning "undecidable".
 * **Superseding is explicit and auditable.** Re-raising a gate that was
   already decided requires retiring the old archive by renaming — never
   deleting — it. (The bug that taught us: a re-raised card silently bounced
@@ -36,8 +40,8 @@ Design points, each earned in production:
   `route` field carries opaque delivery hints; a transport reads pending
   requests, shows them to humans however it likes, and calls `decide`.
 
-Stdlib only. Copy this file into your project or `curl` it; there is nothing
-to install.
+Stdlib only, one file. `pip install fail-closed-gate`, or copy this file into
+your project as `failgate.py`; it imports nothing from its own package.
 
 Freeze this file in whatever tier of your system humans control. If an agent
 can edit the gate, it can decide that silence means yes.
@@ -53,11 +57,16 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
+__version__ = "0.1.0"
+
 SCHEMA_VERSION = "approval-request.v1"
 DECISION_SCHEMA_VERSION = "approval-decision.v1"
 REQUEST_ID_LEN = 12
 DEFAULT_EXPIRY_HOURS = 72.0
 DEFAULT_ROOT = Path(os.environ.get("FAILGATE_ROOT", "./approvals"))
+
+#: The JSON Schemas for requests and decision records ship next to this module.
+SCHEMA_DIR = Path(__file__).resolve().parent / "schema"
 
 #: Every way a request can end. Nothing here means "still open".
 TERMINAL_DECISIONS = frozenset(
@@ -65,6 +74,21 @@ TERMINAL_DECISIONS = frozenset(
 
 #: The only decision that lets the gated action proceed.
 PROCEED_DECISIONS = frozenset({"approved"})
+
+#: Outcomes a later, real decision may replace. Only expiry qualifies: nobody
+#: decided it (it never carries a `decided_by`), so it must not outrank someone
+#: who then does decide. Every other outcome stays final — a double-click or a
+#: replayed webhook must never append a second record.
+SUPERSEDABLE_DECISIONS = frozenset({"expired"})
+
+#: How many failed attempts to show a decision in the transport are tracked
+#: before `needing_sync` stops offering that request for another try. The
+#: decision record is authoritative either way; this only bounds retries of
+#: the *display*.
+SYNC_MAX_ATTEMPTS = 12
+
+#: Keys an archive adds on top of the request it closed.
+_ARCHIVE_KEYS = ("decision", "decision_record", "transport_sync")
 
 
 def utc_now() -> dt.datetime:
@@ -110,6 +134,7 @@ def build_request(
     artifact_ref: str = "",
     approvers: Iterable[str] | None = None,
     route: dict[str, str] | None = None,
+    options: Iterable[str] | None = None,
     expires_in_hours: float | None = DEFAULT_EXPIRY_HOURS,
     created_by: str = "",
     now: dt.datetime | None = None,
@@ -119,9 +144,16 @@ def build_request(
     `route` is opaque to the core: put whatever your transport needs there
     (a chat id, an email address, a webhook URL). `expires_in_hours=None`
     disables expiry — reserve that for gates a sweep should never close.
+
+    `options` turns the gate into "approve one of these": an approval must
+    then name which option it approves (`choice`, 1-based), and nothing else
+    counts as one.
     """
     if not pipeline_id or not subject or not title:
         raise ValueError("pipeline_id, subject and title are required")
+    labels = [str(option).strip() for option in (options or [])]
+    if not all(labels):
+        raise ValueError("an option needs a non-empty label")
     moment = now or utc_now()
     request: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -143,11 +175,36 @@ def build_request(
         request["approvers"] = [str(a) for a in approvers]
     if route:
         request["route"] = {str(k): str(v) for k, v in route.items()}
+    if labels:
+        request["options"] = labels
     if created_by:
         request["created_by"] = created_by
     if expires_in_hours:
         request["expires_at"] = iso(moment + dt.timedelta(hours=float(expires_in_hours)))
     return request
+
+
+def _check_choice(request: dict[str, Any], decision: str, choice: int | None) -> None:
+    """Refuse, before anything is written, a choice the request never offered.
+
+    An approval of a request with options must say which option it approves;
+    a choice on any other decision, or on a request with no options, decides
+    nothing.
+    """
+    options = request.get("options") or []
+    if choice is None:
+        if decision in PROCEED_DECISIONS and options:
+            raise ValueError(f"this request offers {len(options)} options; an "
+                             f"approval must say which one (choice=1..{len(options)})")
+        return
+    if isinstance(choice, bool) or not isinstance(choice, int):
+        raise ValueError(f"choice must be an option number, not {choice!r}")
+    if decision not in PROCEED_DECISIONS:
+        raise ValueError(f"only an approval picks an option, not {decision!r}")
+    if not options:
+        raise ValueError("this request offers no options to choose from")
+    if not 1 <= choice <= len(options):
+        raise ValueError(f"choice {choice} is not an option here (1..{len(options)})")
 
 
 class ApprovalStore:
@@ -211,7 +268,7 @@ class ApprovalStore:
         """Retire a stale resolved archive so a revived gate can be decided.
 
         Deterministic ids mean a re-raised gate reuses its id — but `resolve`
-        treats ANY resolved archive as final, so without this step every
+        treats a decided archive as final, so without this step every
         decision on the revived gate bounces with the OLD outcome while the
         new decision is silently dropped. (Production lesson: three approvals
         lost that way before anyone noticed.) The archive is renamed, never
@@ -223,6 +280,10 @@ class ApprovalStore:
             return None
         stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
         retired = path.with_name(f"{request_id}.superseded-{stamp}.json")
+        n = 1
+        while retired.exists():  # never rename over an earlier retired archive
+            retired = path.with_name(f"{request_id}.superseded-{stamp}-{n}.json")
+            n += 1
         path.rename(retired)
         return retired
 
@@ -235,6 +296,7 @@ class ApprovalStore:
         actor_id: str | None = None,
         actor_name: str | None = None,
         instructions: str = "",
+        choice: int | None = None,
         now: dt.datetime | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Append one decision record and retire the request. Idempotent.
@@ -242,19 +304,44 @@ class ApprovalStore:
         Raises AlreadyResolved (carrying the winning record) on a second
         decision — a double-click, a race, or a replayed webhook must not
         append a second record.
+
+        The one exception is expiry, which is the absence of a decision: a
+        later real decision on an expired request is recorded, and the expiry
+        archive is renamed (never deleted) so the trail shows both. A second
+        expiry never replaces the first.
+
+        `choice` is the 1-based option an approval picks, and is required
+        exactly when the request offers `options`.
         """
         if decision not in TERMINAL_DECISIONS:
             raise ValueError(f"unknown decision {decision!r}; "
                              f"pick from {sorted(TERMINAL_DECISIONS)}")
 
+        request = self.load_pending(request_id)
+        late_after: str | None = None
         existing = self.load_resolved(request_id)
         if existing:
-            raise AlreadyResolved(existing.get("decision_record")
-                                  or {"decision": existing.get("decision")})
+            prior = str(existing.get("decision") or "")
+            if (prior not in SUPERSEDABLE_DECISIONS
+                    or decision in SUPERSEDABLE_DECISIONS):
+                raise AlreadyResolved(existing.get("decision_record")
+                                      or {"decision": prior})
+            # A late answer to an expired gate. Decide the request as it was
+            # raised, unless it has since been re-raised (then the pending
+            # copy is the one being answered).
+            late_after = prior
+            if request is None:
+                request = {k: v for k, v in existing.items() if k not in _ARCHIVE_KEYS}
 
-        request = self.load_pending(request_id)
         if not request:
             raise KeyError(f"no pending approval {request_id!r}")
+        _check_choice(request, decision, choice)
+
+        supersedes: dict[str, str] | None = None
+        if late_after:
+            retired = self.supersede_resolved(request_id)
+            supersedes = {"decision": late_after,
+                          "archived_as": retired.name if retired else ""}
 
         moment = now or utc_now()
         record: dict[str, Any] = {
@@ -268,6 +355,9 @@ class ApprovalStore:
             "decided_at": iso(moment),
             "source": source,
         }
+        if choice is not None:
+            record["choice"] = choice
+            record["choice_label"] = str(request["options"][choice - 1])
         if instructions.strip():
             record["instructions"] = instructions.strip()
         # `expired` deliberately carries no decided_by: nobody decided it, and
@@ -278,6 +368,8 @@ class ApprovalStore:
                                   ("display_name", str(actor_name or "")))
                 if v
             }
+        if supersedes:
+            record["supersedes"] = supersedes
 
         self.decisions_dir.mkdir(parents=True, exist_ok=True)
         ledger = self.decisions_dir / f"approval-{moment.date().isoformat()}.jsonl"
@@ -289,6 +381,100 @@ class ApprovalStore:
         _write_json(self._resolved_path(request_id), archived)
         self._pending_path(request_id).unlink(missing_ok=True)
         return request, record
+
+    # -- transport sync --------------------------------------------------
+    def mark_synced(self, request_id: str, synced: bool, *,
+                    now: dt.datetime | None = None) -> dict[str, Any] | None:
+        """Record whether the transport now shows this request's decision.
+
+        The decision is never in doubt — it is on disk before this runs. This
+        tracks only the *display*: a decided gate whose message still reads
+        "pending" with live buttons is the worst state an approval system can
+        be in, because the approver keeps answering a gate that has already
+        closed. A transport calls this after each attempt to show a decision;
+        `needing_sync` lists the ones worth another try.
+        """
+        archive = self.load_resolved(request_id)
+        if not archive:
+            return None
+        state = dict(archive.get("transport_sync") or {})
+        state["synced"] = bool(synced)
+        state["last_attempt_at"] = iso(now or utc_now())
+        if synced:
+            state.pop("attempts", None)
+        else:
+            state["attempts"] = int(state.get("attempts", 0)) + 1
+        archive["transport_sync"] = state
+        _write_json(self._resolved_path(request_id), archive)
+        return state
+
+    def needing_sync(self, *, max_attempts: int = SYNC_MAX_ATTEMPTS
+                     ) -> list[dict[str, Any]]:
+        """Resolved requests whose decision the transport failed to show.
+
+        Only requests a transport has reported on are listed: an archive with
+        no `transport_sync` marker is left alone, so adopting this later does
+        not re-send history. Retired archives and requests past
+        `max_attempts` are skipped.
+        """
+        if not self.resolved_dir.is_dir():
+            return []
+        out: list[dict[str, Any]] = []
+        for path in sorted(self.resolved_dir.glob("*.json")):
+            if ".superseded-" in path.name:
+                continue
+            archive = _read_json(path)
+            state = (archive or {}).get("transport_sync") or {}
+            if not state or state.get("synced"):
+                continue
+            if int(state.get("attempts", 0)) >= max_attempts:
+                continue
+            out.append(archive)
+        return out
+
+
+def record_decision(
+    store: ApprovalStore,
+    request: dict[str, Any],
+    decision: str,
+    *,
+    source: str,
+    actor_id: str | None = None,
+    actor_name: str | None = None,
+    instructions: str = "",
+    choice: int | None = None,
+    now: dt.datetime | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Raise and resolve a gate in one step, for a decision made elsewhere.
+
+    Some decisions never pass through your transport: a human says yes in a
+    meeting, or an automated reviewer decides under a policy (say, a veto
+    window) that you enforce outside this module. They belong in the same
+    ledger, so downstream code reads one source — but raising a card for a
+    decision nobody is being asked to make trains approvers to ignore cards.
+
+    Same rules as `resolve`: an already-decided gate raises AlreadyResolved
+    (and nothing is written), an expired one accepts the decision, and an
+    already-pending one is resolved as it stands. A recorded decision must
+    name who made it, and expiry is the sweep's to write, never recorded.
+    """
+    if decision not in TERMINAL_DECISIONS - SUPERSEDABLE_DECISIONS:
+        raise ValueError(f"cannot record {decision!r}; pick from "
+                         f"{sorted(TERMINAL_DECISIONS - SUPERSEDABLE_DECISIONS)}")
+    if not (actor_id or actor_name):
+        raise ValueError("a recorded decision must name who made it")
+    request_id = str(request["request_id"])
+    pending = store.load_pending(request_id)
+    if pending is None:
+        existing = store.load_resolved(request_id)
+        if existing and existing.get("decision") not in SUPERSEDABLE_DECISIONS:
+            raise AlreadyResolved(existing.get("decision_record")
+                                  or {"decision": existing.get("decision")})
+        _check_choice(request, decision, choice)
+        store.save_pending(request)
+    return store.resolve(request_id, decision, source=source, actor_id=actor_id,
+                         actor_name=actor_name, instructions=instructions,
+                         choice=choice, now=now)
 
 
 def sweep_expired(store: ApprovalStore,
@@ -354,15 +540,7 @@ def _parse_context(pairs: Iterable[str]) -> dict[str, str]:
     return out
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(
-        prog="failgate",
-        description="Human approval gates where a timeout never reads as consent.")
-    ap.add_argument("--root", default=str(DEFAULT_ROOT),
-                    help="Approvals directory (default ./approvals or $FAILGATE_ROOT).")
-    sub = ap.add_subparsers(dest="command", required=True)
-
-    p = sub.add_parser("request", help="Raise (or re-raise) an approval gate.")
+def _add_request_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pipeline", required=True)
     p.add_argument("--subject", required=True)
     p.add_argument("--title", required=True)
@@ -370,6 +548,38 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--body", default="")
     p.add_argument("--context", action="append", default=[], metavar="K=V")
     p.add_argument("--artifact-ref", default="")
+    p.add_argument("--option", action="append", default=[], metavar="LABEL",
+                   help="An option the approver picks from (repeatable). "
+                        "An approval must then name one with --choice.")
+
+
+def _request_from_args(args: argparse.Namespace, **extra: Any) -> dict[str, Any]:
+    return build_request(
+        pipeline_id=args.pipeline, subject=args.subject, title=args.title,
+        subject_ref=args.subject_ref, body=args.body,
+        context=_parse_context(args.context), artifact_ref=args.artifact_ref,
+        options=args.option, **extra)
+
+
+def _print_already_resolved(exc: AlreadyResolved) -> int:
+    print(json.dumps(exc.record, ensure_ascii=False, indent=2))
+    print("already resolved; the record above won", file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="failgate",
+        description="Human approval gates where a timeout never reads as consent.")
+    ap.add_argument("--version", action="version",
+                    version=f"fail-closed-gate {__version__}")
+    ap.add_argument("--root", default=str(DEFAULT_ROOT),
+                    help="Approvals directory (default ./approvals or $FAILGATE_ROOT).")
+    sub = ap.add_subparsers(dest="command", required=True)
+    human_decisions = sorted(TERMINAL_DECISIONS - SUPERSEDABLE_DECISIONS)
+
+    p = sub.add_parser("request", help="Raise (or re-raise) an approval gate.")
+    _add_request_args(p)
     p.add_argument("--approver", action="append", default=[])
     p.add_argument("--route", action="append", default=[], metavar="K=V",
                    help="Opaque delivery hints for your transport.")
@@ -380,18 +590,41 @@ def main(argv: list[str] | None = None) -> int:
                         "(renamed, never deleted) so the revived gate can be decided.")
 
     p = sub.add_parser("list", help="List pending requests.")
-    p.add_argument("--due", action="store_true", help="Only overdue ones.")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--due", action="store_true", help="Only overdue ones.")
+    group.add_argument("--unsynced", action="store_true",
+                       help="Instead: decided requests your transport failed to show.")
 
     p = sub.add_parser("show", help="Print one request (pending or resolved).")
     p.add_argument("request_id")
 
     p = sub.add_parser("decide", help="Record a human decision.")
     p.add_argument("request_id")
-    p.add_argument("decision", choices=sorted(TERMINAL_DECISIONS - {"expired"}))
+    p.add_argument("decision", choices=human_decisions)
     p.add_argument("--by", required=True, help="Display name of the decider.")
     p.add_argument("--actor-id", default="")
+    p.add_argument("--choice", type=int, default=None, metavar="N",
+                   help="The option an approval picks (1-based), when the request offers options.")
     p.add_argument("--instructions", default="")
     p.add_argument("--source", default="cli")
+
+    p = sub.add_parser("record", help="Raise and decide a gate in one step, for a "
+                                      "decision made outside your transport.")
+    _add_request_args(p)
+    p.add_argument("--decision", required=True, choices=human_decisions)
+    p.add_argument("--by", required=True, help="Who decided: a person or an automated lane.")
+    p.add_argument("--actor-id", default="")
+    p.add_argument("--choice", type=int, default=None, metavar="N")
+    p.add_argument("--instructions", default="")
+    p.add_argument("--source", default="record",
+                   help="How the decision arrived, e.g. meeting, agent-lane.")
+    p.add_argument("--created-by", default="")
+
+    p = sub.add_parser("synced", help="Report whether your transport now shows a "
+                                      "request's decision.")
+    p.add_argument("request_id")
+    p.add_argument("--failed", action="store_true",
+                   help="The attempt failed; keep it in `list --unsynced` for a retry.")
 
     sub.add_parser("sweep", help="Expire overdue requests. Silence is not consent.")
 
@@ -403,13 +636,14 @@ def main(argv: list[str] | None = None) -> int:
     store = ApprovalStore(Path(args.root))
 
     if args.command == "request":
-        request = build_request(
-            pipeline_id=args.pipeline, subject=args.subject, title=args.title,
-            subject_ref=args.subject_ref, body=args.body,
-            context=_parse_context(args.context), artifact_ref=args.artifact_ref,
-            approvers=args.approver, route=_parse_context(args.route),
-            expires_in_hours=args.expires_in_hours or None,
-            created_by=args.created_by)
+        try:
+            request = _request_from_args(
+                args, approvers=args.approver, route=_parse_context(args.route),
+                expires_in_hours=args.expires_in_hours or None,
+                created_by=args.created_by)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         rid = str(request["request_id"])
         if args.supersede:
             retired = store.supersede_resolved(rid)
@@ -425,6 +659,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "list":
+        if args.unsynced:
+            for item in store.needing_sync():
+                attempts = (item.get("transport_sync") or {}).get("attempts", 0)
+                print(f"{item['request_id']}\t{item.get('decision', '')}\t"
+                      f"{attempts}\t{item.get('title', '')}")
+            return 0
         items = store.due_for_expiry() if args.due else store.list_pending()
         for item in items:
             print(f"{item['request_id']}\t{item.get('expires_at', '-')}\t"
@@ -444,15 +684,36 @@ def main(argv: list[str] | None = None) -> int:
             _, record = store.resolve(
                 args.request_id, args.decision, source=args.source,
                 actor_id=args.actor_id, actor_name=args.by,
-                instructions=args.instructions)
+                instructions=args.instructions, choice=args.choice)
         except AlreadyResolved as exc:
-            print(json.dumps(exc.record, ensure_ascii=False, indent=2))
-            print("already resolved; the record above won", file=sys.stderr)
+            return _print_already_resolved(exc)
+        except (KeyError, ValueError) as exc:
+            print(exc.args[0] if exc.args else str(exc), file=sys.stderr)
             return 2
-        except KeyError as exc:
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "record":
+        try:
+            request = _request_from_args(args, created_by=args.created_by)
+            _, record = record_decision(
+                store, request, args.decision, source=args.source,
+                actor_id=args.actor_id, actor_name=args.by,
+                instructions=args.instructions, choice=args.choice)
+        except AlreadyResolved as exc:
+            return _print_already_resolved(exc)
+        except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
         print(json.dumps(record, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "synced":
+        state = store.mark_synced(args.request_id, not args.failed)
+        if state is None:
+            print(f"not decided: {args.request_id}", file=sys.stderr)
+            return 2
+        print(json.dumps(state, ensure_ascii=False))
         return 0
 
     if args.command == "sweep":
